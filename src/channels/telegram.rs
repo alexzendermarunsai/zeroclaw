@@ -1142,13 +1142,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         Ok(resp.bytes().await?.to_vec())
     }
 
-    /// Extract transcription metadata from a voice or audio payload.
+    /// Extract transcription metadata from a voice payload.
     fn parse_voice_metadata(message: &serde_json::Value) -> Option<VoiceMetadata> {
-        let (voice, voice_note) = if let Some(voice) = message.get("voice") {
-            (voice, true)
-        } else {
-            (message.get("audio")?, false)
-        };
+        let voice = message.get("voice")?;
+        let voice_note = true;
 
         let file_id = voice.get("file_id")?.as_str()?.to_string();
         let duration_secs = voice
@@ -1467,25 +1464,28 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// Returns `None` if the message is not a voice message, transcription is disabled,
     /// or the message exceeds duration limits.
     async fn try_parse_voice_message(&self, update: &serde_json::Value) -> Option<ChannelMessage> {
+        let message = update.get("message")?;
+        let metadata = Self::parse_voice_metadata(message)?;
+        let (username, sender_id, sender_identity) = Self::extract_sender_info(message);
+
+        tracing::info!(
+            sender = %sender_identity,
+            duration_secs = metadata.duration_secs,
+            mime_type = metadata.mime_type_hint.as_deref().unwrap_or("unknown"),
+            "Telegram inbound voice note received"
+        );
+
         // Check if transcription is enabled before doing anything else
         let config = match self.transcription.as_ref() {
             Some(c) => c,
             None => {
-                // Log at debug level when a voice message is received but transcription is disabled
-                if let Some(message) = update.get("message") {
-                    if message.get("voice").is_some() || message.get("audio").is_some() {
-                        tracing::debug!(
-                            "Received voice/audio message but transcription is disabled. \
-                             Set [transcription].enabled = true to enable voice transcription."
-                        );
-                    }
-                }
+                tracing::info!(
+                    sender = %sender_identity,
+                    "Voice note ignored because transcription is disabled"
+                );
                 return None;
             }
         };
-        let message = update.get("message")?;
-
-        let metadata = Self::parse_voice_metadata(message)?;
 
         if metadata.duration_secs > config.max_duration_secs {
             tracing::info!(
@@ -1495,8 +1495,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             );
             return None;
         }
-
-        let (username, sender_id, sender_identity) = Self::extract_sender_info(message);
 
         let mut identities = vec![username.as_str()];
         if let Some(id) = sender_id.as_deref() {
@@ -1546,14 +1544,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             chat_id.clone()
         };
 
-        // Check mention_only for group messages
-        // Voice messages cannot contain mentions, so skip in group chats when mention_only is set
-        let is_group = Self::is_group_message(message);
-        if self.mention_only && is_group {
-            return None;
-        }
-
-        // Download and transcribe
         let file_path = match self.get_file_path(&metadata.file_id).await {
             Ok(p) => p,
             Err(e) => {
@@ -1563,23 +1553,37 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         };
 
         let file_name = Self::infer_voice_filename(&file_path, &metadata);
+        let audio_url = format!("{}/file/bot{}/{}", self.api_base, self.bot_token, file_path);
 
-        let audio_data = match self.download_file(&file_path).await {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!("Failed to download voice file: {e}");
-                return None;
+        let text = if super::transcription::uses_kie_speech_to_text(config) {
+            tracing::info!(
+                sender = %sender_identity,
+                "Transcribing voice note with Kie speech-to-text backend"
+            );
+            match super::transcription::transcribe_audio_from_url(&audio_url, config).await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!("Voice transcription failed: {e}");
+                    return None;
+                }
             }
-        };
+        } else {
+            let audio_data = match self.download_file(&file_path).await {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!("Failed to download voice file: {e}");
+                    return None;
+                }
+            };
 
-        let text =
             match super::transcription::transcribe_audio(audio_data, &file_name, config).await {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::warn!("Voice transcription failed: {e}");
                     return None;
                 }
-            };
+            }
+        };
 
         if text.trim().is_empty() {
             tracing::info!("Voice transcription returned empty text, skipping");
@@ -1661,7 +1665,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
         let reply_text = if let Some(text) = reply.get("text").and_then(serde_json::Value::as_str) {
             text.to_string()
-        } else if reply.get("voice").is_some() || reply.get("audio").is_some() {
+        } else if reply.get("voice").is_some() {
             let reply_mid = reply.get("message_id").and_then(serde_json::Value::as_i64);
             let chat_id = message
                 .get("chat")
@@ -4751,17 +4755,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_voice_metadata_extracts_audio() {
+    fn parse_voice_metadata_ignores_audio_messages() {
         let msg = serde_json::json!({
             "audio": {
                 "file_id": "audio456",
                 "duration": 30
             }
         });
-        let meta = TelegramChannel::parse_voice_metadata(&msg).unwrap();
-        assert_eq!(meta.file_id, "audio456");
-        assert_eq!(meta.duration_secs, 30);
-        assert!(!meta.voice_note);
+        assert!(TelegramChannel::parse_voice_metadata(&msg).is_none());
     }
 
     #[test]
